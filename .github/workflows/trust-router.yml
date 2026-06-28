@@ -1,0 +1,87 @@
+# Trust Router v0 — Agent Change gate (the "Action status" artifact).
+#
+# Encodes ONLY the two repeated governance fields (grading_independent_of_actor,
+# authority) as a PORTABLE required status check. This is the runtime gate that
+# t_d14b8f1a proved is missing on a free-tier private main (branches/main/
+# protection -> HTTP 403): branch protection cannot make those two fields
+# *required*, so the gate lives here in Actions instead, where it runs on any
+# repo tier.
+#
+# It (1) runs the two-field grader over the PR body, (2) applies the routing
+# label, (3) writes a job summary, and (4) sets the check status:
+#   - strict mode (default): the check is RED unless route == AUTONOMOUS-PASS,
+#     so "Trust Router / gate" can be added as a required status check wherever
+#     branch protection IS available.
+#   - advisory mode: the check is always green; the route survives as a label
+#     only (use on free-tier private main where the required-check path is 403).
+#
+# Toggle via repo variable TRUST_ROUTER_MODE (strict|advisory); defaults strict.
+
+name: Trust Router
+
+on:
+  pull_request_target:
+    types: [opened, edited, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: write   # to apply the routing label
+  issues: write          # labels are issue labels under the hood
+
+concurrency:
+  group: trust-router-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  gate:
+    name: gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the trust-router gate
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/trust-router
+          sparse-checkout-cone-mode: false
+
+      - name: Materialize the PR body
+        id: body
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          printf '%s' "$PR_BODY" > pr_body.md
+          echo "wrote $(wc -c < pr_body.md) bytes of PR body"
+
+      - name: Route the change (two-field gate)
+        id: route
+        env:
+          MODE: ${{ vars.TRUST_ROUTER_MODE || 'strict' }}
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+        run: |
+          python3 .github/trust-router/route.py \
+            --body-file pr_body.md \
+            --author "$AUTHOR" \
+            --mode "$MODE" \
+            --summary-file "$GITHUB_STEP_SUMMARY" \
+            --github-output "$GITHUB_OUTPUT"
+        # In strict mode route.py exits 1 unless AUTONOMOUS-PASS, which fails
+        # this step and (because it is the required check) blocks the merge.
+        continue-on-error: false
+
+      - name: Apply the routing label
+        # Always runs, even when the gate step failed, so the label explains WHY.
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          LABEL: ${{ steps.route.outputs.label }}
+        run: |
+          set -euo pipefail
+          [ -n "${LABEL:-}" ] || { echo "no label emitted (router did not run)"; exit 0; }
+          # Ensure the label exists (idempotent), then de-dupe ours and apply.
+          gh label create "$LABEL" --color BFD4F2 --description "Trust Router v0 route" 2>/dev/null || true
+          for l in trust-router/autonomous-pass trust-router/skim-review \
+                   trust-router/mandatory-review trust-router/blocked-for-spec; do
+            [ "$l" = "$LABEL" ] || gh pr edit "$PR" --remove-label "$l" 2>/dev/null || true
+          done
+          gh pr edit "$PR" --add-label "$LABEL"
+          echo "applied label: $LABEL"
